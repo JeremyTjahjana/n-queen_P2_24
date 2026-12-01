@@ -6,17 +6,17 @@
 namespace {
 
 using Mask = std::uint32_t;
-constexpr int MAX_N = 12;
 
+// Specialize by size and row so the hot search uses fixed offsets and shifts.
+template <int n>
 struct Search {
-  int n;
-  Mask board;
-  Mask allowed[MAX_N];
-  int columns[MAX_N];
+  static constexpr Mask board = (Mask{1} << n) - 1;
+  Mask allowed[n];
+  int columns[n];
   std::vector<std::vector<int>> solutions;
 
   void emitOrbit() {
-    int orbit[8][MAX_N];
+    int orbit[8][n];
     const int end = n - 1;
     for (int row = 0; row < n; ++row) {
       const int col = columns[row];
@@ -38,94 +38,106 @@ struct Search {
       tied = true;
       if (std::lexicographical_compare(orbit[i] + 1, orbit[i] + n, columns + 1, columns + n)) return;
     }
-    for (int i = 0; i < 8; ++i) {
-      bool duplicate = false;
-      if (tied) {
-        for (int j = 0; j < i && !duplicate; ++j)
-          duplicate = orbit[i][0] == orbit[j][0] && std::equal(orbit[i] + 1, orbit[i] + n, orbit[j] + 1);
-      }
-      if (!duplicate) solutions.emplace_back(orbit[i], orbit[i] + n);
+    // No reflection can fix a nonattacking placement. A quarter-turn has
+    // two distinct images, a half-turn four, and a generic orbit eight.
+    int size = 8;
+    if (tied && std::equal(orbit[0], orbit[0] + n, orbit[3])) {
+      size = std::equal(orbit[0], orbit[0] + n, orbit[5]) ? 2 : 4;
     }
+    const int order[8] = {0, 1, 4, 5, 2, 3, 6, 7};
+    for (int i = 0; i < size; ++i) solutions.emplace_back(orbit[order[i]], orbit[order[i]] + n);
   }
 
   static Mask attacks(Mask bit, int distance) {
     return bit | (bit << distance) | (bit >> distance);
   }
 
-  void finishFour(int row, Mask free, Mask first, Mask second, Mask third, Mask fourth) {
-    // Each unused column must appear in at least one of the remaining candidate masks.
-    if (!first || !second || !third || !fourth || (first | second | third | fourth) != free) return;
-    while (first) {
-      const Mask a = first & -first;
-      first ^= a;
-      Mask next = second & ~attacks(a, 1);
-      const Mask lastTwo = third & ~attacks(a, 2);
-      const Mask lastOne = fourth & ~attacks(a, 3);
-      if (!lastTwo || !lastOne || (next | lastTwo | lastOne) != (free ^ a)) continue;
-      while (next) {
-        const Mask b = next & -next;
-        next ^= b;
-        Mask tail = lastTwo & ~attacks(b, 1);
-        const Mask end = lastOne & ~attacks(b, 2);
-        if (!end) continue;
-        while (tail) {
-          const Mask c = tail & -tail;
-          tail ^= c;
-          const Mask d = end & ~attacks(c, 1);
-          if (!d) continue;
-          columns[row] = __builtin_ctz(a);
-          columns[row + 1] = __builtin_ctz(b);
-          columns[row + 2] = __builtin_ctz(c);
-          columns[row + 3] = __builtin_ctz(d);
-          emitOrbit();
+  // Four row masks per word: 16 bits per row and at most 12 in use.
+  using Lanes = std::uint64_t;
+  Lanes attackNear[n], attackFar[n];
+
+  void initAttacks() {
+    for (int c = 0; c < n; ++c) {
+      const Mask bit = Mask{1} << c;
+      Lanes near = 0;
+      for (int i = 0; i < 4; ++i) {
+        near |= Lanes(attacks(bit, i + 1) & board) << (16 * i);
+      }
+      attackNear[c] = near;
+      // With at most six live rows, only one lane remains in far after a move.
+      attackFar[c] = attacks(bit, 5) & board;
+    }
+  }
+
+  template <int count>
+  static bool anyEmpty(Lanes x) {
+    // Subtract one per live lane: an empty lane sets an otherwise unused high bit.
+    constexpr Lanes marks = 0x8000800080008000ULL >> ((4 - count) * 16);
+    constexpr Lanes ones = 0x0001000100010001ULL >> ((4 - count) * 16);
+    return ((x - ones) & marks) != 0;
+  }
+
+  template <int row>
+  void finish(Mask free, Lanes near, Lanes far) {
+    constexpr int remaining = n - row;
+    if constexpr (remaining == 1) {
+      if (near) {
+        columns[row] = __builtin_ctzll(near);
+        emitOrbit();
+      }
+    } else {
+      if (anyEmpty<remaining >= 4 ? 4 : remaining>(near)) return;
+      if constexpr (remaining > 4) {
+        if (anyEmpty<remaining - 4>(far)) return;
+      }
+      if constexpr (remaining >= 4) {
+        // Every unused column needs a candidate in at least one remaining row.
+        Lanes covered = near | far;
+        covered |= covered >> 32;
+        covered |= covered >> 16;
+        if (Mask(covered & 0xffff) != free) return;
+      }
+      for (Mask bits = near & 0xffff; bits; bits &= bits - 1) {
+        const int col = __builtin_ctz(bits);
+        columns[row] = col;
+        if constexpr (remaining > 4) {
+          const Lanes after = ((near >> 16) | (far << 48)) & ~attackNear[col];
+          finish<row + 1>(free ^ (Mask{1} << col), after, (far >> 16) & ~attackFar[col]);
+        } else {
+          finish<row + 1>(free ^ (Mask{1} << col), (near >> 16) & ~attackNear[col], 0);
         }
       }
     }
   }
 
-  Mask safe(int row, Mask free, Mask left, Mask right, int distance) const {
-    return free & allowed[row + distance] & ~((left << distance) | (right >> distance));
+  template <int row, int offset>
+  void masks(Mask free, Mask left, Mask right, Lanes& near, Lanes& far) const {
+    const Lanes possible = free & allowed[row + offset] & ~((left << offset) | (right >> offset));
+    if constexpr (offset < 4) near |= possible << (16 * offset);
+    else far |= possible << (16 * (offset - 4));
+    if constexpr (row + offset + 1 < n) masks<row, offset + 1>(free, left, right, near, far);
   }
 
-  void visit(int row, Mask used, Mask left, Mask right) {
-    if (row == n - 5 || row == n - 4) {
+  template <int row>
+  void visit(Mask used, Mask left, Mask right) {
+    if constexpr (n - row <= 6) {
       const Mask free = board & ~used;
-      Mask first = safe(row, free, left, right, 0);
-      const Mask second = safe(row, free, left, right, 1);
-      const Mask third = safe(row, free, left, right, 2);
-      const Mask fourth = safe(row, free, left, right, 3);
-      if (row == n - 4) {
-        finishFour(row, free, first, second, third, fourth);
-        return;
-      }
-
-      const Mask fifth = safe(row, free, left, right, 4);
-      if (!second || !third || !fourth || !fifth || (first | second | third | fourth | fifth) != free) return;
-      while (first) {
-        const Mask bit = first & -first;
-        first ^= bit;
+      Lanes near = 0, far = 0;
+      masks<row, 0>(free, left, right, near, far);
+      finish<row>(free, near, far);
+    } else {
+      Mask candidates = allowed[row] & ~(used | left | right);
+      while (candidates) {
+        const Mask bit = candidates & -candidates;
+        candidates ^= bit;
         columns[row] = __builtin_ctz(bit);
-        finishFour(row + 1, free ^ bit, second & ~attacks(bit, 1), third & ~attacks(bit, 2),
-                   fourth & ~attacks(bit, 3), fifth & ~attacks(bit, 4));
+        visit<row + 1>(used | bit, (left | bit) << 1, (right | bit) >> 1);
       }
-      return;
-    }
-    if (row == n) {
-      emitOrbit();
-      return;
-    }
-
-    Mask candidates = allowed[row] & ~(used | left | right);
-    while (candidates) {
-      const Mask bit = candidates & -candidates;
-      candidates ^= bit;
-      columns[row] = __builtin_ctz(bit);
-      visit(row + 1, used | bit, (left | bit) << 1, (right | bit) >> 1);
     }
   }
 
   void visitFrom(Mask bit) {
-    visit(1, bit, bit << 1, bit >> 1);
+    visit<1>(bit, bit << 1, bit >> 1);
   }
 
   void run() {
@@ -137,7 +149,7 @@ struct Search {
       for (int row = 2; row < n; ++row) allowed[row] = row < second ? board & ~Mask{2} : board;
       const Mask bit = Mask{1} << second;
       columns[1] = second;
-      visit(2, Mask{1} | bit, (Mask{2} | bit) << 1, bit >> 1);
+      visit<2>(Mask{1} | bit, (Mask{2} | bit) << 1, bit >> 1);
     }
 
     const Mask withoutEdges = board & ~(Mask{1} | (Mask{1} << (n - 1)));
@@ -151,13 +163,29 @@ struct Search {
   }
 };
 
+template <int n>
+std::vector<std::vector<int>> solve() {
+  Search<n> search{};
+  // Extra output capacity avoids intermediate vector growth.
+  if constexpr (n >= 7) search.solutions.reserve(Mask{1} << (n + (n >= 11 ? 2 : 0)));
+  search.initAttacks();
+  search.run();
+  return std::move(search.solutions);
+}
+
 }  // namespace
 
 std::vector<std::vector<int>> solveNQueens(int n) {
-  if (n < 4 || n > MAX_N) return {};
-
-  Search search{n, (Mask{1} << n) - 1, {}, {}, {}};
-  if (n >= 10) search.solutions.reserve(Mask{1} << (n + 2));
-  search.run();
-  return std::move(search.solutions);
+  switch (n) {
+    case 4: return solve<4>();
+    case 5: return solve<5>();
+    case 6: return solve<6>();
+    case 7: return solve<7>();
+    case 8: return solve<8>();
+    case 9: return solve<9>();
+    case 10: return solve<10>();
+    case 11: return solve<11>();
+    case 12: return solve<12>();
+    default: return {};
+  }
 }
