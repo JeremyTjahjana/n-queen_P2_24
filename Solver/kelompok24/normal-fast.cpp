@@ -141,7 +141,6 @@ struct Search {
   }
 
   void run() {
-    // D4 edge pruning reference: Calvinismee/n-queen_P2_7, normal-v3.cpp (dd86ae4).
     // Orient the board so the queen nearest a corner on any edge is on the top edge at the left.
     columns[0] = 0;
     for (int second = 2; second < n; ++second) {
